@@ -230,6 +230,8 @@ ALIAS = {
     "man utd": "manchester united", "olympique de marseille": "marseille",
     "stade rennais": "rennes", "santander": "real racing club de santander",
     "racing santander": "real racing club de santander",
+    "deportivo alaves": "alaves", "stade brestois 29": "brest",
+    "rcd espanyol de barcelona": "espanyol", "stade rennais 1901": "rennes",
 }
 
 
@@ -820,6 +822,7 @@ def main():
     report, picks = [], []
     cc_stats = {"events": 0, "books": set(), "dead": False}
     unmatched = set()
+    live_skipped = 0
     only = [x for x in os.getenv("LEAGUES", "").split(",") if x]
 
     for sport, code in LEAGUES.items():
@@ -838,6 +841,9 @@ def main():
 
         cc_left = CC_MAX_EVENTS
         for ev in sorted(events, key=lambda e: e["commence_time"]):
+            if parse_t(ev["commence_time"]) <= now:
+                live_skipped += 1      # pågående match: live-odds är inte jämförbara mellan bolag
+                continue
             bm_lists = [ev.get("bookmakers", [])]
             if ENABLE_BTTS:
                 bm_lists.append(fetch_btts(sport, ev["id"]))
@@ -930,6 +936,8 @@ def main():
                          if (hx or ax) else "",
             })
 
+    if live_skipped:
+        print(f"\n({live_skipped} pågående matcher hoppades över: live-odds går inte att jämföra mellan bolag)")
     if unmatched:
         print("\nLagnamn utan träff (lägg till i ALIAS i betting_agent.py om du vill ha statistik för dem):")
         for nm, srcname, near in sorted(unmatched):
