@@ -46,6 +46,11 @@ VALUE_THRESHOLD = 0.04      # 4 % edge mot konsensus
 OUTLIER_THRESHOLD = 0.08    # 8 % över medianodds
 MODEL_THRESHOLD = 0.08      # modellen är grov, så högre tröskel
 SHARP_BOOK = "pinnacle"
+# Bolag du faktiskt kan spela hos. Övriga används bara som referens för "rättvisa" odds.
+# Lägg till/ta bort nycklar efter vad som syns i loggen (t.ex. "svenskaspel").
+BETTABLE = {"unibet_se", "betsson", "nordicbet", "coolbet", "leovegas_se"}
+MAX_ODDS = 8.0              # ignorera value på extrema outsiders (mest brus)
+ARB_MIN = 0.005             # arbitrage måste ge minst 0,5 % för att flaggas
 MIN_BOOKS = 3
 
 
@@ -89,47 +94,59 @@ def label(market, point):
 
 
 def no_vig(outcomes):
-    inv = {k: 1 / v for k, v in outcomes.items()}
-    t = sum(inv.values())
-    return {k: v / t for k, v in inv.items()}
+    """Power-metod: tar mer marginal från outsiders än en enkel proportionell metod,
+    vilket ger färre falska value-signaler på höga odds."""
+    p = {k: 1 / v for k, v in outcomes.items()}
+    lo, hi = 0.5, 5.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if sum(x ** mid for x in p.values()) > 1:
+            lo = mid
+        else:
+            hi = mid
+    k = (lo + hi) / 2
+    return {n: x ** k for n, x in p.items()}
 
 
 def analyze_group(lbl, books, expected):
     books = {b: o for b, o in books.items() if len(o) == expected}
     if len(books) < MIN_BOOKS:
         return [], None
+    bet = {b: o for b, o in books.items() if b in BETTABLE}
+    if not bet:
+        return [], None
     names = list(next(iter(books.values())).keys())
     out = []
 
-    # Arbitrage
-    best = {n: max(((o[n], b) for b, o in books.items() if n in o), key=lambda x: x[0])
+    # Arbitrage (bara mellan bolag du kan spela hos)
+    best = {n: max(((o[n], b) for b, o in bet.items() if n in o), key=lambda x: x[0])
             for n in names}
     margin = sum(1 / best[n][0] for n in names)
-    if margin < 1:
+    if margin < 1 - ARB_MIN:
         out.append(("ARBITRAGE", f"{lbl}: {(1 / margin - 1) * 100:.2f}% garanterat | "
                     + ", ".join(f"{n} @{best[n][0]} ({best[n][1]})" for n in names)))
 
-    # Rättvisa odds
+    # Rättvisa odds från ALLA bolag (Pinnacle om det finns, annars snitt)
     if SHARP_BOOK in books:
         fair, ref = no_vig(books[SHARP_BOOK]), SHARP_BOOK
     else:
         pb = [no_vig(o) for o in books.values()]
         fair, ref = {n: statistics.mean(p[n] for p in pb) for n in names}, "konsensus"
 
-    for b, odds in books.items():
-        if b == SHARP_BOOK:
-            continue
+    for b, odds in bet.items():
         for n in names:
+            if odds[n] > MAX_ODDS:
+                continue
             edge = odds[n] * fair[n] - 1
             if edge >= VALUE_THRESHOLD:
                 out.append(("VALUE", f"{lbl}: {n} @{odds[n]} hos {b} | fair "
                             f"{1 / fair[n]:.2f} ({ref}) | edge {edge * 100:.1f}%"))
 
-    # Avvikare
+    # Avvikare: dina bolag mot medianen för alla
     for n in names:
         med = statistics.median(o[n] for o in books.values())
-        for b, o in books.items():
-            if o[n] >= med * (1 + OUTLIER_THRESHOLD):
+        for b, o in bet.items():
+            if o[n] >= med * (1 + OUTLIER_THRESHOLD) and o[n] <= MAX_ODDS:
                 out.append(("AVVIKER", f"{lbl}: {n} @{o[n]} hos {b} (median {med:.2f})"))
     return out, best
 
@@ -149,7 +166,8 @@ def team_stats(code):
                          params={"status": "FINISHED"}, timeout=20)
         r.raise_for_status()
     except requests.RequestException as e:
-        print(f"  (statistik misslyckades: {e})")
+        body = e.response.text[:300] if getattr(e, "response", None) is not None else ""
+        print(f"  (statistik misslyckades: {e} | svar: {body})")
         return {}
 
     games = defaultdict(list)
