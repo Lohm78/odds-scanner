@@ -7,7 +7,8 @@ Betting-agent för fotboll: 1X2, Över/Under och BTTS.
 Flaggor:  ARBITRAGE, VALUE (mot no-vig-marknad), AVVIKER (odds över median),
           MODELL (försiktig Poisson-modell blandad med marknaden, bara O/U och BTTS).
 
-Loggar VALUE- och MODELL-signaler till signals.csv, rättar dem mot verkliga resultat
+TOPPLISTA: rangordnar de mest intressanta spelen (poäng 0-100) och visar dem överst.
+Loggar VALUE-, MODELL- och TOPP-signaler till signals.csv, rättar dem mot verkliga resultat
 vid senare körningar och visar träffprocent/ROI på rapportsidan (betting_report.html).
 
 Setup:
@@ -60,7 +61,15 @@ ARB_MIN = 0.005
 W_MODEL = 0.30              # 30 % modell, 70 % marknad
 K_PRIOR = 6                 # "låtsasmatcher" som drar lagens snitt mot ligasnittet
 N_SPLIT = 8                 # antal senaste hemma-/bortamatcher som används
-LOGGED_KINDS = {"VALUE", "MODELL"}
+SIGNAL_KINDS = {"VALUE", "MODELL"}
+LOGGED_KINDS = SIGNAL_KINDS | {"TOPP"}
+
+# Topplista: hårda krav, sedan poäng
+TOP_N = 5
+TOP_MIN_EDGE = 0.025        # minst 2,5 % edge mot MARKNADEN (inte bara modellen)
+TOP_MAX_EDGE = 0.10         # över 10 % är oftast gamla odds
+TOP_MAX_ODDS = 5.0
+TOP_MAX_HOURS = 168         # max 7 dagar till avspark
 
 
 # ---------- Odds ----------
@@ -120,10 +129,10 @@ def analyze_group(lbl, books, expected):
     """Returnerar (texter, bästa odds, rättvisa sannolikheter, strukturerade signaler)."""
     books = {b: o for b, o in books.items() if len(o) == expected}
     if len(books) < MIN_BOOKS:
-        return [], None, None, []
+        return [], None, None, [], {}
     bet = {b: o for b, o in books.items() if b in BETTABLE}
     if not bet:
-        return [], None, None, []
+        return [], None, None, [], {}
     names = list(next(iter(books.values())).keys())
     out, sigs = [], []
 
@@ -156,7 +165,12 @@ def analyze_group(lbl, books, expected):
         for b, o in bet.items():
             if o[n] >= med * (1 + OUTLIER_THRESHOLD) and o[n] <= MAX_ODDS:
                 out.append(("AVVIKER", f"{lbl}: {n} @{o[n]} hos {b} (median {med:.2f})"))
-    return out, best, fair, sigs
+    cand = {}
+    for n in names:
+        nb = sum(1 for o in bet.values() if o[n] * fair[n] - 1 >= 0.015)
+        cand[n] = {"odds": best[n][0], "book": best[n][1], "fair": fair[n],
+                   "edge_mkt": best[n][0] * fair[n] - 1, "n_books": nb}
+    return out, best, fair, sigs, cand
 
 
 # ---------- Namn ----------
@@ -260,17 +274,23 @@ def pois_cdf(k, lam):
     return sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k + 1))
 
 
-def model_findings(lbl, market, point, best, fair, h, a, lg):
-    if not (best and fair and h and a and lg):
-        return [], []
+def model_probs(market, point, h, a, lg):
+    """Modellens råa sannolikheter per utfall, eller None om modell saknas."""
+    if not (h and a and lg):
+        return None
     lh, la = expected_goals(h, a, lg)
     if market == "btts":
         pm = (1 - math.exp(-lh)) * (1 - math.exp(-la))
-        probs = {"Yes": pm, "No": 1 - pm}
-    elif market == "totals" and point is not None and point % 1 == 0.5:
+        return {"Yes": pm, "No": 1 - pm}
+    if market == "totals" and point is not None and point % 1 == 0.5:
         over = 1 - pois_cdf(int(point), lh + la)
-        probs = {"Over": over, "Under": 1 - over}
-    else:
+        return {"Over": over, "Under": 1 - over}
+    return None
+
+
+def model_findings(lbl, market, point, best, fair, h, a, lg):
+    probs = model_probs(market, point, h, a, lg)
+    if not (best and fair and probs):
         return [], []
     out, sigs = [], []
     for n, p_model in probs.items():
@@ -288,15 +308,55 @@ def model_findings(lbl, market, point, best, fair, h, a, lg):
     return out, sigs
 
 
+def score_pick(c, p_model, hours):
+    """Poäng 0-100. Edge mot marknaden väger tyngst; modellen kan bara stödja eller dra ned."""
+    why = [f"edge mot marknaden {c['edge_mkt'] * 100:.1f}%"]
+    pts = min(c["edge_mkt"], 0.08) / 0.08 * 40
+    nb = c["n_books"]
+    pts += min(nb, 3) / 3 * 20
+    why.append(f"{nb} av dina bolag ligger över marknaden")
+    if p_model is not None:
+        if p_model >= c["fair"]:
+            pts += 20
+            why.append("modellen håller med")
+        elif p_model < c["fair"] - 0.03:
+            pts -= 10
+            why.append("modellen håller INTE med")
+        else:
+            why.append("modellen neutral")
+    if c["odds"] <= 3.5:
+        pts += 10
+    elif c["odds"] <= 5:
+        pts += 5
+    if hours <= 48:
+        pts += 10
+    elif hours <= 96:
+        pts += 5
+    when = f"om {hours:.0f} h" if hours < 48 else f"om {hours / 24:.0f} dagar"
+    why.append(f"avspark {when}")
+    return max(0, min(100, round(pts))), why
+
+
 # ---------- Signallogg ----------
 FIELDS = ["id", "logged_at", "commence_time", "sport", "code", "event_id", "home", "away",
           "kind", "market", "point", "selection", "book", "odds", "prob", "edge",
-          "status", "profit"]
+          "status", "profit", "score"]
 UTC = datetime.timezone.utc
 
 
 def parse_t(s):
     return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def make_row(now, info, kind, selection, book, odds, prob, edge, score=""):
+    return {"id": f"{info['event_id']}|{info['market']}|{info['point']}|{selection}|{kind}",
+            "logged_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "commence_time": info["commence_time"], "sport": info["sport"], "code": info["code"],
+            "event_id": info["event_id"], "home": info["home"], "away": info["away"],
+            "kind": kind, "market": info["market"],
+            "point": "" if info["point"] is None else info["point"], "selection": selection,
+            "book": book, "odds": odds, "prob": round(prob, 4), "edge": round(edge, 4),
+            "status": "pending", "profit": "", "score": score}
 
 
 def load_log():
@@ -399,8 +459,11 @@ padding:2px 6px;margin-right:8px;text-align:center}
 table{width:100%;border-collapse:collapse;font-size:14px;margin-top:6px}
 th,td{text-align:right;padding:5px 4px;border-top:1px solid var(--bd)}
 th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mut);font-size:12px}
+.pick{padding:9px 0;border-top:1px solid var(--bd)}.pick:first-of-type{border-top:0}
+.rank{font-weight:700;color:var(--mut);margin-right:6px}.sc{float:right;font-size:12px;font-weight:700;color:var(--val)}
 </style></head><body>
 <h1>Betting-scanner</h1><div class="ts">Uppdaterad %%TS%% · %%N%% matcher med fynd</div>
+%%PICKS%%
 %%SUMMARY%%
 <div class="bar" id="bar">
 <button class="on" data-k="ALL">Alla</button><button data-k="ARBITRAGE">Arbitrage</button>
@@ -437,7 +500,25 @@ def summary_html(summ):
             '</div></section>')
 
 
-def write_html(report, summ, path="betting_report.html"):
+def picks_html(top):
+    if not top:
+        return ('<section class="card"><div class="lg">Mest intressanta just nu</div>'
+                '<div class="st">Inga spel uppfyller kraven just nu.</div></section>')
+    items = ""
+    for i, p in enumerate(top, 1):
+        items += (f'<div class="pick"><span class="sc">poäng {p["score"]}</span>'
+                  f'<div><span class="rank">#{i}</span><b>{html.escape(p["label"])}: '
+                  f'{html.escape(p["selection"])} @{p["odds"]}</b> hos {html.escape(p["book"])}</div>'
+                  f'<div class="st">{html.escape(p["match"])} · {html.escape(p["league"])} · '
+                  f'{html.escape(p["time"])}</div>'
+                  f'<div class="st">{html.escape(" · ".join(p["why"]))}</div></div>')
+    return ('<section class="card"><div class="lg">Mest intressanta just nu</div>'
+            f'{items}<div class="st">Rangordnat efter poäng (0-100). Krav: minst 2,5 % edge mot marknaden, '
+            'odds under 5, avspark inom 7 dagar. Poäng över 50 är ovanligt. Kolla alltid oddsen, '
+            'startelvor och skador innan du gör något.</div></section>')
+
+
+def write_html(report, summ, top, path="betting_report.html"):
     cards = []
     for r in report:
         rows = "".join(
@@ -450,7 +531,7 @@ def write_html(report, summ, path="betting_report.html"):
             f'{rows}</section>')
     body = "".join(cards) or '<div class="empty">Inga fynd just nu.</div>'
     page = (TEMPLATE.replace("%%CARDS%%", body).replace("%%N%%", str(len(report)))
-            .replace("%%SUMMARY%%", summary_html(summ))
+            .replace("%%PICKS%%", picks_html(top)).replace("%%SUMMARY%%", summary_html(summ))
             .replace("%%TS%%", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(page)
@@ -464,7 +545,7 @@ def main():
     log = load_log()
     known = {r["id"] for r in log}
     now = datetime.datetime.now(UTC)
-    report = []
+    report, picks = [], []
     only = [x for x in os.getenv("LEAGUES", "").split(",") if x]
 
     for sport, code in LEAGUES.items():
@@ -485,30 +566,41 @@ def main():
                 bm_lists.append(fetch_btts(sport, ev["id"]))
             h = find_team(ev["home_team"], stats)
             a = find_team(ev["away_team"], stats)
+            hours = (parse_t(ev["commence_time"]) - now).total_seconds() / 3600
+            upcoming = hours > 0
 
             findings, new = [], {}
-            upcoming = parse_t(ev["commence_time"]) > now
             for (market, point), books in collect_groups(bm_lists).items():
                 lbl = label(market, point)
-                f, best, fair, sigs = analyze_group(lbl, books, 3 if market == "h2h" else 2)
+                info = {"event_id": ev["id"], "commence_time": ev["commence_time"],
+                        "sport": sport, "code": code, "home": ev["home_team"],
+                        "away": ev["away_team"], "market": market, "point": point}
+                f, best, fair, sigs, cand = analyze_group(lbl, books, 3 if market == "h2h" else 2)
                 mf, msigs = model_findings(lbl, market, point, best, fair, h, a, lg)
                 findings += f + mf
                 if not upcoming:
                     continue
-                for s in sigs + msigs:
-                    if s["kind"] not in LOGGED_KINDS:
+
+                for s_ in sigs + msigs:
+                    row = make_row(now, info, s_["kind"], s_["selection"], s_["book"],
+                                   s_["odds"], s_["prob"], s_["edge"])
+                    sid = row["id"]
+                    if sid in known or (sid in new and float(new[sid]["odds"]) >= s_["odds"]):
                         continue
-                    sid = f"{ev['id']}|{market}|{point}|{s['selection']}|{s['kind']}"
-                    if sid in known or (sid in new and new[sid]["odds"] >= s["odds"]):
+                    new[sid] = row
+
+                mp = model_probs(market, point, h, a, lg)
+                for n, c in cand.items():
+                    if not (TOP_MIN_EDGE <= c["edge_mkt"] <= TOP_MAX_EDGE
+                            and c["odds"] <= TOP_MAX_ODDS and hours <= TOP_MAX_HOURS):
                         continue
-                    new[sid] = {
-                        "id": sid, "logged_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "commence_time": ev["commence_time"], "sport": sport, "code": code,
-                        "event_id": ev["id"], "home": ev["home_team"], "away": ev["away_team"],
-                        "kind": s["kind"], "market": market,
-                        "point": "" if point is None else point, "selection": s["selection"],
-                        "book": s["book"], "odds": s["odds"], "prob": round(s["prob"], 4),
-                        "edge": round(s["edge"], 4), "status": "pending", "profit": ""}
+                    score, why = score_pick(c, mp.get(n) if mp else None, hours)
+                    picks.append({"info": info, "label": lbl, "selection": n, "book": c["book"],
+                                  "odds": c["odds"], "fair": c["fair"], "edge": c["edge_mkt"],
+                                  "score": score, "why": why,
+                                  "match": f"{ev['home_team']} - {ev['away_team']}",
+                                  "league": sport.replace("soccer_", "").replace("_", " ").title(),
+                                  "time": ev["commence_time"].replace("T", " ").replace("Z", " UTC")})
             log.extend(new.values())
             known.update(new)
 
@@ -526,15 +618,29 @@ def main():
                 "home": fmt(h), "away": fmt(a), "findings": findings,
             })
 
+    picks.sort(key=lambda p: (-p["score"], -p["edge"]))
+    top = picks[:TOP_N]
+    print("\n=== TOPPLISTA: mest intressanta just nu ===")
+    if not top:
+        print("  Inga spel uppfyller kraven.")
+    for i, p in enumerate(top, 1):
+        print(f"  #{i} [{p['score']}] {p['label']}: {p['selection']} @{p['odds']} ({p['book']}) | "
+              f"{p['match']} | {' · '.join(p['why'])}")
+        row = make_row(now, p["info"], "TOPP", p["selection"], p["book"], p["odds"],
+                       p["fair"], p["edge"], p["score"])
+        if row["id"] not in known:
+            log.append(row)
+            known.add(row["id"])
+
     settled = settle(log)
     save_log(log)
     summ = summarize(log)
     print(f"\nLogg: {len(log)} signaler, {settled} avgjorda i denna körning.")
-    for k, s in summ.items():
-        print(f"  {k}: {s['n']} avgjorda, träff {pct(s['hit'])}, "
-              f"ROI {'–' if s['roi'] is None else format(s['roi'] * 100, '+.1f') + '%'}, "
-              f"{s['pending']} väntar")
-    write_html(report, summ)
+    for k, s_ in summ.items():
+        print(f"  {k}: {s_['n']} avgjorda, träff {pct(s_['hit'])}, "
+              f"ROI {'–' if s_['roi'] is None else format(s_['roi'] * 100, '+.1f') + '%'}, "
+              f"{s_['pending']} väntar")
+    write_html(report, summ, top)
 
 
 if __name__ == "__main__":
