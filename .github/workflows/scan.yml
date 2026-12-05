@@ -6,7 +6,7 @@ on:
   workflow_dispatch:       # knapp för att köra manuellt
 
 permissions:
-  contents: read
+  contents: write   # behövs för att spara signals.csv i repot
   pages: write
   id-token: write
 
@@ -34,6 +34,12 @@ jobs:
           REGIONS: "eu"
           ENABLE_BTTS: "0"
           # LEAGUES: "soccer_epl,soccer_spain_la_liga"   # avkommentera för färre ligor
+      - name: Spara signallogg i repot
+        run: |
+          git config user.name "odds-bot"
+          git config user.email "odds-bot@users.noreply.github.com"
+          git add signals.csv
+          git diff --cached --quiet || (git commit -m "Uppdatera signaler" && git push)
       - run: mkdir site && mv betting_report.html site/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
