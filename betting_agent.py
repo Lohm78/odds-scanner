@@ -227,6 +227,9 @@ ALIAS = {
     "dortmund": "borussia dortmund", "leverkusen": "bayer leverkusen",
     "ein frankfurt": "eintracht frankfurt", "paris sg": "paris saint germain",
     "inter": "inter milan", "lyon": "olympique lyonnais", "st etienne": "saint etienne",
+    "man utd": "manchester united", "olympique de marseille": "marseille",
+    "stade rennais": "rennes", "santander": "real racing club de santander",
+    "racing santander": "real racing club de santander",
 }
 
 
@@ -815,7 +818,8 @@ def main():
     known = {r["id"] for r in log}
     now = datetime.datetime.now(UTC)
     report, picks = [], []
-    cc_stats = {"events": 0, "books": set()}
+    cc_stats = {"events": 0, "books": set(), "dead": False}
+    unmatched = set()
     only = [x for x in os.getenv("LEAGUES", "").split(",") if x]
 
     for sport, code in LEAGUES.items():
@@ -838,7 +842,7 @@ def main():
             if ENABLE_BTTS:
                 bm_lists.append(fetch_btts(sport, ev["id"]))
             ev_hours = (parse_t(ev["commence_time"]) - now).total_seconds() / 3600
-            if ENABLE_CC and 0 < ev_hours <= CC_HOURS and cc_left > 0:
+            if ENABLE_CC and not cc_stats["dead"] and 0 < ev_hours <= CC_HOURS and cc_left > 0:
                 cc_left -= 1
                 cc_bms = fetch_cc(sport, ev["id"])
                 bm_lists.append(cc_bms)
@@ -846,10 +850,19 @@ def main():
                 for bm in cc_bms:
                     if bm["markets"]:
                         cc_stats["books"].add(bm["key"])
+                if cc_stats["events"] >= 2 and not (cc_stats["books"] & BETTABLE):
+                    cc_stats["dead"] = True
+                    print("  (Inget av dina bolag har hörnor/kort i API:et, hämtar inga fler matcher för att spara kvot)")
             h = find_team(ev["home_team"], stats)
             a = find_team(ev["away_team"], stats)
             hx = find_team(ev["home_team"], xs)
             ax = find_team(ev["away_team"], xs)
+            for nm, got, src, srcname in ((ev["home_team"], h, stats, "resultat"),
+                                          (ev["away_team"], a, stats, "resultat"),
+                                          (ev["home_team"], hx, xs, "extra"),
+                                          (ev["away_team"], ax, xs, "extra")):
+                if src and not got:
+                    unmatched.add((nm, srcname, tuple(sorted(src, key=lambda k: -sim(nm, k))[:2])))
             hours = (parse_t(ev["commence_time"]) - now).total_seconds() / 3600
             upcoming = hours > 0
 
@@ -917,6 +930,10 @@ def main():
                          if (hx or ax) else "",
             })
 
+    if unmatched:
+        print("\nLagnamn utan träff (lägg till i ALIAS i betting_agent.py om du vill ha statistik för dem):")
+        for nm, srcname, near in sorted(unmatched):
+            print(f"  {nm} ({srcname}) - närmast: {', '.join(near)}")
     if ENABLE_CC:
         print(f"\nHörnor/kort: {cc_stats['events']} matcher hämtade. Bolag med marknaden i API:et: "
               f"{', '.join(sorted(cc_stats['books'])) or 'inga'}")
