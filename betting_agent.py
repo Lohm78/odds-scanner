@@ -4,6 +4,7 @@ Betting-agent för fotboll: 1X2, Över/Under och BTTS.
 - Odds: The Odds API (https://the-odds-api.com)
 - Resultat/form: football-data.org (https://www.football-data.org)
 - Skott, skott på mål, hörnor, kort, fouls: football-data.co.uk (gratis CSV, ingen nyckel)
+- Odds på totalt antal hörnor och kort (valfritt, ENABLE_CC=1): The Odds API, kostar extra kvot
 
 Flaggor:  ARBITRAGE, VALUE (mot no-vig-marknad), AVVIKER (odds över median),
           MODELL (försiktig Poisson-modell blandad med marknaden, bara O/U och BTTS).
@@ -66,6 +67,17 @@ N_SPLIT = 8                 # antal senaste hemma-/bortamatcher som används
 SIGNAL_KINDS = {"VALUE", "MODELL"}
 N_X = 10                    # antal senaste matcher för skott/hörnor/kort
 W_SHOTS = float(os.getenv("W_SHOTS", "0.35"))   # vikt för skottbaserad måluppskattning
+def env_num(name, default):
+    v = os.getenv(name)
+    return float(v) if v else default
+
+
+ENABLE_CC = os.getenv("ENABLE_CC", "0") == "1"       # odds på hörnor/kort (kostar extra API-kvot)
+CC_FIELD = {"alternate_totals_corners": "corners", "alternate_totals_cards": "cards"}
+CC_HOURS = env_num("CC_HOURS", 48)                   # bara matcher som börjar inom så många timmar
+CC_MAX_EVENTS = int(env_num("CC_MAX_EVENTS", 3))     # max matcher per liga och körning
+CC_MIN_BOOKS = 2
+W_CC = 0.25                                          # modellens vikt för hörnor/kort
 CSV_LEAGUE = {"PL": "E0", "PD": "SP1", "BL1": "D1", "SA": "I1", "FL1": "F1"}
 LOGGED_KINDS = SIGNAL_KINDS | {"TOPP"}
 
@@ -101,6 +113,17 @@ def fetch_btts(sport, event_id):
         return []
 
 
+def fetch_cc(sport, event_id):
+    """Total hörnor/kort för en match. Kostar (antal marknader x antal regioner) kvotenheter."""
+    try:
+        r = api_get(f"https://api.the-odds-api.com/v4/sports/{sport}/events/{event_id}/odds",
+                    {"markets": ",".join(CC_FIELD)})
+        return r.json().get("bookmakers", [])
+    except requests.RequestException as e:
+        print(f"  (hörnor/kort misslyckades: {e})")
+        return []
+
+
 def collect_groups(bookmaker_lists):
     """(marknad, linje) -> bolag -> {utfall: odds}"""
     groups = defaultdict(lambda: defaultdict(dict))
@@ -113,7 +136,8 @@ def collect_groups(bookmaker_lists):
 
 
 def label(market, point):
-    return {"h2h": "1X2", "btts": "BTTS"}.get(market, f"O/U {point}")
+    return {"h2h": "1X2", "btts": "BTTS", "alternate_totals_corners": f"Hörnor O/U {point}",
+            "alternate_totals_cards": f"Kort O/U {point}"}.get(market, f"O/U {point}")
 
 
 def no_vig(outcomes):
@@ -130,10 +154,10 @@ def no_vig(outcomes):
     return {n: x ** k for n, x in p.items()}
 
 
-def analyze_group(lbl, books, expected):
+def analyze_group(lbl, books, expected, min_books=MIN_BOOKS):
     """Returnerar (texter, bästa odds, rättvisa sannolikheter, strukturerade signaler)."""
     books = {b: o for b, o in books.items() if len(o) == expected}
-    if len(books) < MIN_BOOKS:
+    if len(books) < min_books:
         return [], None, None, [], {}
     bet = {b: o for b, o in books.items() if b in BETTABLE}
     if not bet:
@@ -280,7 +304,7 @@ def team_stats(code):
 
 
 # ---------- Extra statistik (skott, hörnor, kort) ----------
-_xcache, _xleague = {}, {}
+_xcache, _xleague, _xresults = {}, {}, {}
 
 
 def season_codes(now):
@@ -313,6 +337,15 @@ def _side(r, p):
             "y": _num(r, f"{p}Y"), "r": _num(r, f"{p}R")}
 
 
+def parse_csv_date(txt):
+    for f in ("%d/%m/%Y", "%d/%m/%y"):
+        try:
+            return datetime.datetime.strptime(txt.strip(), f).date()
+        except ValueError:
+            pass
+    return None
+
+
 def extra_stats(code):
     """Snitt per lag över senaste N_X matcherna: gjorda/insläppta mål, skott, skott på mål,
     hörnor, kort och fouls. Källa: football-data.co.uk."""
@@ -333,9 +366,15 @@ def extra_stats(code):
         print(f"  (extra statistik misslyckades: {e})")
         return {}
 
-    games, all_g, all_t = defaultdict(list), [], []
+    games, all_g, all_t, xres = defaultdict(list), [], [], []
     for r in rows:
         hm, aw = _side(r, "H"), _side(r, "A")
+        d = parse_csv_date(r.get("Date", ""))
+        if d and r.get("HomeTeam") and r.get("AwayTeam"):
+            xres.append({"home": r["HomeTeam"], "away": r["AwayTeam"], "date": d,
+                         "corners": None if None in (hm["c"], aw["c"]) else hm["c"] + aw["c"],
+                         "cards": None if None in (hm["y"], aw["y"]) else
+                         hm["y"] + aw["y"] + (hm["r"] or 0) + (aw["r"] or 0)})
         for team, own, opp in ((r.get("HomeTeam"), hm, aw), (r.get("AwayTeam"), aw, hm)):
             if not team:
                 continue
@@ -355,6 +394,7 @@ def extra_stats(code):
     if gm and tm:
         _xleague[code] = {"goals": gm, "sot": tm, "conv": gm / tm}
     _xcache[code] = out
+    _xresults[code] = xres
     return out
 
 
@@ -421,8 +461,28 @@ def pois_cdf(k, lam):
     return sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k + 1))
 
 
+def cc_lambda(market, hx, ax):
+    """Förväntat antal hörnor eller kort (gula + röda) i matchen, utifrån lagens snitt."""
+    if not (hx and ax):
+        return None
+    if market == "alternate_totals_corners":
+        v = (hx["cf"], hx["ca"], ax["cf"], ax["ca"])
+        return None if None in v else (v[0] + v[3]) / 2 + (v[2] + v[1]) / 2
+    if market == "alternate_totals_cards":
+        if None in (hx["yf"], ax["yf"]):
+            return None
+        return hx["yf"] + (hx["rf"] or 0) + ax["yf"] + (ax["rf"] or 0)
+    return None
+
+
 def model_probs(market, point, h, a, lg, hx=None, ax=None, lgx=None):
     """Modellens råa sannolikheter per utfall, eller None om modell saknas."""
+    if market in CC_FIELD:
+        lam = cc_lambda(market, hx, ax)
+        if lam is None or point is None or point % 1 != 0.5:
+            return None
+        over = 1 - pois_cdf(int(point), lam)
+        return {"Over": over, "Under": 1 - over}
     if not (h and a and lg):
         return None
     lh, la = expected_goals(h, a, lg, hx, ax, lgx)
@@ -444,7 +504,8 @@ def model_findings(lbl, market, point, best, fair, h, a, lg, hx=None, ax=None, l
         if n not in best or n not in fair or best[n][0] > MAX_ODDS:
             continue
         p_mkt = fair[n]
-        p_blend = W_MODEL * p_model + (1 - W_MODEL) * p_mkt
+        w = W_CC if market in CC_FIELD else W_MODEL
+        p_blend = w * p_model + (1 - w) * p_mkt
         edge = best[n][0] * p_blend - 1
         if edge >= MODEL_THRESHOLD:
             out.append(("MODELL", f"{lbl}: {n} @{best[n][0]} ({best[n][1]}) | marknad "
@@ -573,6 +634,19 @@ def find_result(row, results):
     return best
 
 
+def find_xvalue(row):
+    """Faktiskt antal hörnor/kort från football-data.co.uk-CSV (kan släpa några dagar)."""
+    t0 = parse_t(row["commence_time"]).date()
+    best, score = None, 0
+    for r in _xresults.get(row["code"], []):
+        if abs((r["date"] - t0).days) > 1:
+            continue
+        s1, s2 = sim(row["home"], r["home"]), sim(row["away"], r["away"])
+        if s1 >= 0.6 and s2 >= 0.6 and s1 + s2 > score:
+            best, score = r, s1 + s2
+    return best.get(CC_FIELD[row["market"]]) if best else None
+
+
 def settle(log):
     now, done = datetime.datetime.now(UTC), 0
     for row in log:
@@ -580,12 +654,19 @@ def settle(log):
             continue
         if parse_t(row["commence_time"]) + datetime.timedelta(hours=3) > now:
             continue
-        res = find_result(row, _results.get(row["code"], []))
-        if not res:
-            continue
-        won = did_win(row, res["hg"], res["ag"])
-        if won is None:
-            continue
+        if row["market"] in CC_FIELD:
+            val = find_xvalue(row)
+            if val is None:
+                continue
+            pt = float(row["point"])
+            won = val > pt if row["selection"] == "Over" else val < pt
+        else:
+            res = find_result(row, _results.get(row["code"], []))
+            if not res:
+                continue
+            won = did_win(row, res["hg"], res["ag"])
+            if won is None:
+                continue
         row["status"] = "won" if won else "lost"
         row["profit"] = round(float(row["odds"]) - 1, 4) if won else -1.0
         done += 1
@@ -734,6 +815,7 @@ def main():
     known = {r["id"] for r in log}
     now = datetime.datetime.now(UTC)
     report, picks = [], []
+    cc_stats = {"events": 0, "books": set()}
     only = [x for x in os.getenv("LEAGUES", "").split(",") if x]
 
     for sport, code in LEAGUES.items():
@@ -750,10 +832,20 @@ def main():
         xs = extra_stats(code)
         lgx = _xleague.get(code)
 
-        for ev in events:
+        cc_left = CC_MAX_EVENTS
+        for ev in sorted(events, key=lambda e: e["commence_time"]):
             bm_lists = [ev.get("bookmakers", [])]
             if ENABLE_BTTS:
                 bm_lists.append(fetch_btts(sport, ev["id"]))
+            ev_hours = (parse_t(ev["commence_time"]) - now).total_seconds() / 3600
+            if ENABLE_CC and 0 < ev_hours <= CC_HOURS and cc_left > 0:
+                cc_left -= 1
+                cc_bms = fetch_cc(sport, ev["id"])
+                bm_lists.append(cc_bms)
+                cc_stats["events"] += 1
+                for bm in cc_bms:
+                    if bm["markets"]:
+                        cc_stats["books"].add(bm["key"])
             h = find_team(ev["home_team"], stats)
             a = find_team(ev["away_team"], stats)
             hx = find_team(ev["home_team"], xs)
@@ -763,11 +855,15 @@ def main():
 
             findings, new = [], {}
             for (market, point), books in collect_groups(bm_lists).items():
+                if market in CC_FIELD and (point is None or point % 1 != 0.5
+                                           or point > (10.5 if market.endswith("cards") else 20)):
+                    continue  # hel-/kvartslinjer och bookingpoäng hoppas över
                 lbl = label(market, point)
                 info = {"event_id": ev["id"], "commence_time": ev["commence_time"],
                         "sport": sport, "code": code, "home": ev["home_team"],
                         "away": ev["away_team"], "market": market, "point": point}
-                f, best, fair, sigs, cand = analyze_group(lbl, books, 3 if market == "h2h" else 2)
+                f, best, fair, sigs, cand = analyze_group(lbl, books, 3 if market == "h2h" else 2,
+                                                         CC_MIN_BOOKS if market in CC_FIELD else MIN_BOOKS)
                 mf, msigs = model_findings(lbl, market, point, best, fair, h, a, lg, hx, ax, lgx)
                 findings += f + mf
                 if not upcoming:
@@ -821,6 +917,9 @@ def main():
                          if (hx or ax) else "",
             })
 
+    if ENABLE_CC:
+        print(f"\nHörnor/kort: {cc_stats['events']} matcher hämtade. Bolag med marknaden i API:et: "
+              f"{', '.join(sorted(cc_stats['books'])) or 'inga'}")
     picks.sort(key=lambda p: (-p["score"], -p["edge"]))
     top = picks[:TOP_N]
     print("\n=== TOPPLISTA: mest intressanta just nu ===")
