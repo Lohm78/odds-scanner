@@ -2,7 +2,8 @@
 """
 Betting-agent för fotboll: 1X2, Över/Under och BTTS.
 - Odds: The Odds API (https://the-odds-api.com)
-- Statistik: football-data.org (https://www.football-data.org)
+- Resultat/form: football-data.org (https://www.football-data.org)
+- Skott, skott på mål, hörnor, kort, fouls: football-data.co.uk (gratis CSV, ingen nyckel)
 
 Flaggor:  ARBITRAGE, VALUE (mot no-vig-marknad), AVVIKER (odds över median),
           MODELL (försiktig Poisson-modell blandad med marknaden, bara O/U och BTTS).
@@ -18,6 +19,7 @@ Setup:
 
 Ingen garanti för vinst. Spela ansvarsfullt (stodlinjen.se, 020-819 100).
 """
+import io
 import os
 import re
 import sys
@@ -62,6 +64,9 @@ W_MODEL = 0.30              # 30 % modell, 70 % marknad
 K_PRIOR = 6                 # "låtsasmatcher" som drar lagens snitt mot ligasnittet
 N_SPLIT = 8                 # antal senaste hemma-/bortamatcher som används
 SIGNAL_KINDS = {"VALUE", "MODELL"}
+N_X = 10                    # antal senaste matcher för skott/hörnor/kort
+W_SHOTS = float(os.getenv("W_SHOTS", "0.35"))   # vikt för skottbaserad måluppskattning
+CSV_LEAGUE = {"PL": "E0", "PD": "SP1", "BL1": "D1", "SA": "I1", "FL1": "F1"}
 LOGGED_KINDS = SIGNAL_KINDS | {"TOPP"}
 
 # Topplista: hårda krav, sedan poäng
@@ -184,8 +189,30 @@ def norm(name):
     return " ".join(t for t in n.split() if t not in STOP)
 
 
+ALIAS = {
+    "man united": "manchester united", "man city": "manchester city",
+    "nott m forest": "nottingham forest", "spurs": "tottenham hotspur",
+    "tottenham": "tottenham hotspur", "wolves": "wolverhampton wanderers",
+    "newcastle": "newcastle united", "west ham": "west ham united",
+    "brighton": "brighton and hove albion", "leeds": "leeds united",
+    "ipswich": "ipswich town", "leicester": "leicester city", "hull": "hull city",
+    "coventry": "coventry city", "norwich": "norwich city", "west brom": "west bromwich albion",
+    "ath madrid": "atletico madrid", "ath bilbao": "athletic bilbao", "sociedad": "real sociedad",
+    "vallecano": "rayo vallecano", "betis": "real betis", "celta": "celta vigo",
+    "espanol": "espanyol", "m gladbach": "borussia monchengladbach",
+    "dortmund": "borussia dortmund", "leverkusen": "bayer leverkusen",
+    "ein frankfurt": "eintracht frankfurt", "paris sg": "paris saint germain",
+    "inter": "inter milan", "lyon": "olympique lyonnais", "st etienne": "saint etienne",
+}
+
+
+def an(name):
+    n = norm(name)
+    return ALIAS.get(n, n)
+
+
 def sim(a, b):
-    return difflib.SequenceMatcher(None, norm(a), norm(b)).ratio()
+    return difflib.SequenceMatcher(None, an(a), an(b)).ratio()
 
 
 def find_team(name, stats):
@@ -252,6 +279,115 @@ def team_stats(code):
     return out
 
 
+# ---------- Extra statistik (skott, hörnor, kort) ----------
+_xcache, _xleague = {}, {}
+
+
+def season_codes(now):
+    start = now.year if now.month >= 7 else now.year - 1
+    return f"{start % 100:02d}{(start + 1) % 100:02d}", f"{(start - 1) % 100:02d}{start % 100:02d}"
+
+
+def fetch_csv_rows(season, name):
+    r = requests.get(f"https://www.football-data.co.uk/mmz4281/{season}/{name}.csv", timeout=25)
+    r.raise_for_status()
+    return list(csv.DictReader(io.StringIO(r.content.decode("utf-8-sig", errors="replace"))))
+
+
+def _num(r, k):
+    try:
+        v = r.get(k)
+        return float(v) if v not in (None, "") else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _mean(xs):
+    xs = [x for x in xs if x is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def _side(r, p):
+    return {"g": _num(r, f"FT{p}G"), "s": _num(r, f"{p}S"), "t": _num(r, f"{p}ST"),
+            "c": _num(r, f"{p}C"), "f": _num(r, f"{p}F"),
+            "y": _num(r, f"{p}Y"), "r": _num(r, f"{p}R")}
+
+
+def extra_stats(code):
+    """Snitt per lag över senaste N_X matcherna: gjorda/insläppta mål, skott, skott på mål,
+    hörnor, kort och fouls. Källa: football-data.co.uk."""
+    if code in _xcache:
+        return _xcache[code]
+    name = CSV_LEAGUE.get(code)
+    if not name:
+        return {}
+    cur, prev = season_codes(datetime.datetime.now(UTC))
+    try:
+        rows = [r for r in fetch_csv_rows(cur, name) if _num(r, "FTHG") is not None]
+        if len(rows) < 60:
+            try:
+                rows = [r for r in fetch_csv_rows(prev, name) if _num(r, "FTHG") is not None] + rows
+            except requests.RequestException:
+                pass
+    except requests.RequestException as e:
+        print(f"  (extra statistik misslyckades: {e})")
+        return {}
+
+    games, all_g, all_t = defaultdict(list), [], []
+    for r in rows:
+        hm, aw = _side(r, "H"), _side(r, "A")
+        for team, own, opp in ((r.get("HomeTeam"), hm, aw), (r.get("AwayTeam"), aw, hm)):
+            if not team:
+                continue
+            games[team].append({"gf": own["g"], "ga": opp["g"], "sf": own["s"], "sa": opp["s"],
+                                "tf": own["t"], "ta": opp["t"], "cf": own["c"], "ca": opp["c"],
+                                "yf": own["y"], "rf": own["r"], "ff": own["f"]})
+            all_g.append(own["g"])
+            all_t.append(own["t"])
+
+    out = {}
+    for t, g in games.items():
+        last = g[-N_X:]
+        d = {k: _mean([x[k] for x in last]) for k in last[0]}
+        d["n"] = len(last)
+        out[t] = d
+    gm, tm = _mean(all_g), _mean(all_t)
+    if gm and tm:
+        _xleague[code] = {"goals": gm, "sot": tm, "conv": gm / tm}
+    _xcache[code] = out
+    return out
+
+
+def _v(x, d=1):
+    return "–" if x is None else f"{x:.{d}f}"
+
+
+def fmt_x(x):
+    if not x:
+        return "n/a"
+    return (f"skott {_v(x['sf'])} (mot {_v(x['sa'])}) | på mål {_v(x['tf'])} ({_v(x['ta'])}) | "
+            f"hörnor {_v(x['cf'])} ({_v(x['ca'])}) | gula {_v(x['yf'])} | röda {_v(x['rf'], 2)} | "
+            f"fouls {_v(x['ff'])}")
+
+
+def match_expect(hx, ax):
+    """Grov förväntan för matchen: medelvärde av lagets egna snitt och motståndarens insläppta."""
+    if not (hx and ax):
+        return ""
+    parts = []
+    if None not in (hx["cf"], hx["ca"], ax["cf"], ax["ca"]):
+        parts.append(f"hörnor ~{(hx['cf'] + ax['ca']) / 2 + (ax['cf'] + hx['ca']) / 2:.1f}")
+    if None not in (hx["yf"], ax["yf"]):
+        parts.append(f"gula ~{hx['yf'] + ax['yf']:.1f}")
+    if None not in (hx["rf"], ax["rf"]):
+        parts.append(f"röda ~{hx['rf'] + ax['rf']:.2f}")
+    if None not in (hx["sf"], hx["sa"], ax["sf"], ax["sa"]):
+        parts.append(f"skott ~{(hx['sf'] + ax['sa']) / 2 + (ax['sf'] + hx['sa']) / 2:.0f}")
+    if None not in (hx["tf"], hx["ta"], ax["tf"], ax["ta"]):
+        parts.append(f"på mål ~{(hx['tf'] + ax['ta']) / 2 + (ax['tf'] + hx['ta']) / 2:.1f}")
+    return "Förväntat i matchen (grovt snitt): " + " | ".join(parts) if parts else ""
+
+
 def fmt(s):
     if not s:
         return "n/a"
@@ -263,10 +399,21 @@ def shrink(total, n, prior):
     return (total + K_PRIOR * prior) / (n + K_PRIOR)
 
 
-def expected_goals(h, a, lg):
-    """Hemma-/borta-uppdelat, dragit mot ligasnittet."""
+def expected_goals(h, a, lg, hx=None, ax=None, lgx=None):
+    """Hemma-/borta-uppdelat, dragit mot ligasnittet. Blandas med en skottbaserad
+    uppskattning (skott på mål x ligans målandel) när skottdata finns."""
     lh = (shrink(h["hgf"], h["hn"], lg["home"]) + shrink(a["aga"], a["an"], lg["home"])) / 2
     la = (shrink(a["agf"], a["an"], lg["away"]) + shrink(h["hga"], h["hn"], lg["away"])) / 2
+    need = ("tf", "ta")
+    if (W_SHOTS > 0 and hx and ax and lgx and all(hx.get(k) is not None for k in need)
+            and all(ax.get(k) is not None for k in need)):
+        def sh(x, k):
+            return shrink(x[k] * x["n"], x["n"], lgx["sot"])
+        avg = (lg["home"] + lg["away"]) / 2
+        lh_s = (sh(hx, "tf") + sh(ax, "ta")) / 2 * lgx["conv"] * lg["home"] / avg
+        la_s = (sh(ax, "tf") + sh(hx, "ta")) / 2 * lgx["conv"] * lg["away"] / avg
+        lh = (1 - W_SHOTS) * lh + W_SHOTS * lh_s
+        la = (1 - W_SHOTS) * la + W_SHOTS * la_s
     return lh, la
 
 
@@ -274,11 +421,11 @@ def pois_cdf(k, lam):
     return sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k + 1))
 
 
-def model_probs(market, point, h, a, lg):
+def model_probs(market, point, h, a, lg, hx=None, ax=None, lgx=None):
     """Modellens råa sannolikheter per utfall, eller None om modell saknas."""
     if not (h and a and lg):
         return None
-    lh, la = expected_goals(h, a, lg)
+    lh, la = expected_goals(h, a, lg, hx, ax, lgx)
     if market == "btts":
         pm = (1 - math.exp(-lh)) * (1 - math.exp(-la))
         return {"Yes": pm, "No": 1 - pm}
@@ -288,8 +435,8 @@ def model_probs(market, point, h, a, lg):
     return None
 
 
-def model_findings(lbl, market, point, best, fair, h, a, lg):
-    probs = model_probs(market, point, h, a, lg)
+def model_findings(lbl, market, point, best, fair, h, a, lg, hx=None, ax=None, lgx=None):
+    probs = model_probs(market, point, h, a, lg, hx, ax, lgx)
     if not (best and fair and probs):
         return [], []
     out, sigs = [], []
@@ -342,10 +489,39 @@ FIELDS = ["id", "logged_at", "commence_time", "sport", "code", "event_id", "home
           "kind", "market", "point", "selection", "book", "odds", "prob", "edge",
           "status", "profit", "score"]
 UTC = datetime.timezone.utc
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Europe/Stockholm")
+except Exception:  # saknar tidszonsdata (t.ex. Windows utan tzdata)
+    TZ = UTC
+WD = ["mån", "tis", "ons", "tors", "fre", "lör", "sön"]
+MON = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 
 
 def parse_t(s):
     return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def local_dt(iso):
+    return parse_t(iso).astimezone(TZ)
+
+
+def fmt_time(iso):
+    return local_dt(iso).strftime("%Y-%m-%d %H:%M")
+
+
+def date_key(iso):
+    return local_dt(iso).strftime("%Y-%m-%d")
+
+
+def day_label(key):
+    d = datetime.date.fromisoformat(key)
+    today = datetime.datetime.now(TZ).date()
+    if d == today:
+        return "Idag"
+    if d == today + datetime.timedelta(days=1):
+        return "Imorgon"
+    return f"{WD[d.weekday()].capitalize()} {d.day} {MON[d.month - 1]}"
 
 
 def make_row(now, info, kind, selection, book, odds, prob, edge, score=""):
@@ -465,20 +641,27 @@ th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mut
 <h1>Betting-scanner</h1><div class="ts">Uppdaterad %%TS%% · %%N%% matcher med fynd</div>
 %%PICKS%%
 %%SUMMARY%%
+%%DAYS%%
 <div class="bar" id="bar">
-<button class="on" data-k="ALL">Alla</button><button data-k="ARBITRAGE">Arbitrage</button>
+<button class="on" data-k="ALL">Alla typer</button><button data-k="ARBITRAGE">Arbitrage</button>
 <button data-k="VALUE">Value</button><button data-k="MODELL">Modell</button>
 <button data-k="AVVIKER">Avviker</button></div>
 <div id="list">%%CARDS%%</div>
 <p class="ts">Modellen är grov och odds ändras snabbt. Kontrollera alltid hos bolaget. Spela ansvarsfullt: stodlinjen.se, 020-819 100.</p>
 <script>
-const bar=document.getElementById('bar');
-bar.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
-bar.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
-const k=b.dataset.k;
-document.querySelectorAll('#list .card').forEach(c=>{let any=false;
-c.querySelectorAll('.f').forEach(f=>{const s=k==='ALL'||f.dataset.k===k;f.style.display=s?'':'none';if(s)any=true});
-c.style.display=any?'':'none'})});
+const S={k:'ALL',d:'ALL'};
+function setOn(bar,btn){bar.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===btn));}
+function apply(){
+document.querySelectorAll('#list .card').forEach(c=>{
+const dayOk=S.d==='ALL'||c.dataset.d===S.d;let any=false;
+c.querySelectorAll('.f').forEach(f=>{const s=dayOk&&(S.k==='ALL'||f.dataset.k===S.k);f.style.display=s?'':'none';if(s)any=true});
+c.style.display=any?'':'none'});
+let n=0;document.querySelectorAll('#picks .pick').forEach(p=>{const s=S.d==='ALL'||p.dataset.d===S.d;p.style.display=s?'':'none';if(s)n++});
+const e=document.getElementById('pk-empty');if(e)e.style.display=n?'none':'';
+}
+document.getElementById('bar').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;setOn(e.currentTarget,b);S.k=b.dataset.k;apply()});
+const db=document.getElementById('dbar');
+if(db)db.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;setOn(db,b);S.d=b.dataset.d;apply()});
 </script></body></html>"""
 
 
@@ -506,14 +689,15 @@ def picks_html(top):
                 '<div class="st">Inga spel uppfyller kraven just nu.</div></section>')
     items = ""
     for i, p in enumerate(top, 1):
-        items += (f'<div class="pick"><span class="sc">poäng {p["score"]}</span>'
+        items += (f'<div class="pick" data-d="{p["date"]}"><span class="sc">poäng {p["score"]}</span>'
                   f'<div><span class="rank">#{i}</span><b>{html.escape(p["label"])}: '
                   f'{html.escape(p["selection"])} @{p["odds"]}</b> hos {html.escape(p["book"])}</div>'
                   f'<div class="st">{html.escape(p["match"])} · {html.escape(p["league"])} · '
                   f'{html.escape(p["time"])}</div>'
                   f'<div class="st">{html.escape(" · ".join(p["why"]))}</div></div>')
-    return ('<section class="card"><div class="lg">Mest intressanta just nu</div>'
-            f'{items}<div class="st">Rangordnat efter poäng (0-100). Krav: minst 2,5 % edge mot marknaden, '
+    return ('<section class="card" id="picks"><div class="lg">Mest intressanta just nu</div>'
+            f'{items}<div class="st" id="pk-empty" style="display:none">Inga toppspel den dagen.</div>'
+            '<div class="st">Rangordnat efter poäng (0-100). Krav: minst 2,5 % edge mot marknaden, '
             'odds under 5, avspark inom 7 dagar. Poäng över 50 är ovanligt. Kolla alltid oddsen, '
             'startelvor och skador innan du gör något.</div></section>')
 
@@ -525,13 +709,17 @@ def write_html(report, summ, top, path="betting_report.html"):
             f'<div class="f {k.lower()}" data-k="{k}"><span class="b">{k}</span>{html.escape(m)}</div>'
             for k, m in r["findings"])
         cards.append(
-            f'<section class="card"><div class="lg">{html.escape(r["league"])} · '
+            f'<section class="card" data-d="{r["date"]}"><div class="lg">{html.escape(r["league"])} · '
             f'{html.escape(r["time"])}</div><h2>{html.escape(r["match"])}</h2>'
-            f'<div class="st">Hemma: {html.escape(r["home"])}<br>Borta: {html.escape(r["away"])}</div>'
+            f'<div class="st">Hemma: {html.escape(r["home"])}<br>Borta: {html.escape(r["away"])}{r.get("extra", "")}</div>'
             f'{rows}</section>')
+    days = sorted({r["date"] for r in report} | {p["date"] for p in top})
+    day_bar = ('<div class="bar" id="dbar"><button class="on" data-d="ALL">Alla dagar</button>'
+               + "".join(f'<button data-d="{d}">{html.escape(day_label(d))}</button>' for d in days)
+               + "</div>") if days else ""
     body = "".join(cards) or '<div class="empty">Inga fynd just nu.</div>'
     page = (TEMPLATE.replace("%%CARDS%%", body).replace("%%N%%", str(len(report)))
-            .replace("%%PICKS%%", picks_html(top)).replace("%%SUMMARY%%", summary_html(summ))
+            .replace("%%DAYS%%", day_bar).replace("%%PICKS%%", picks_html(top)).replace("%%SUMMARY%%", summary_html(summ))
             .replace("%%TS%%", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(page)
@@ -559,6 +747,8 @@ def main():
             continue
         stats = team_stats(code)
         lg = _league.get(code)
+        xs = extra_stats(code)
+        lgx = _xleague.get(code)
 
         for ev in events:
             bm_lists = [ev.get("bookmakers", [])]
@@ -566,6 +756,8 @@ def main():
                 bm_lists.append(fetch_btts(sport, ev["id"]))
             h = find_team(ev["home_team"], stats)
             a = find_team(ev["away_team"], stats)
+            hx = find_team(ev["home_team"], xs)
+            ax = find_team(ev["away_team"], xs)
             hours = (parse_t(ev["commence_time"]) - now).total_seconds() / 3600
             upcoming = hours > 0
 
@@ -576,7 +768,7 @@ def main():
                         "sport": sport, "code": code, "home": ev["home_team"],
                         "away": ev["away_team"], "market": market, "point": point}
                 f, best, fair, sigs, cand = analyze_group(lbl, books, 3 if market == "h2h" else 2)
-                mf, msigs = model_findings(lbl, market, point, best, fair, h, a, lg)
+                mf, msigs = model_findings(lbl, market, point, best, fair, h, a, lg, hx, ax, lgx)
                 findings += f + mf
                 if not upcoming:
                     continue
@@ -589,7 +781,7 @@ def main():
                         continue
                     new[sid] = row
 
-                mp = model_probs(market, point, h, a, lg)
+                mp = model_probs(market, point, h, a, lg, hx, ax, lgx)
                 for n, c in cand.items():
                     if not (TOP_MIN_EDGE <= c["edge_mkt"] <= TOP_MAX_EDGE
                             and c["odds"] <= TOP_MAX_ODDS and hours <= TOP_MAX_HOURS):
@@ -600,22 +792,33 @@ def main():
                                   "score": score, "why": why,
                                   "match": f"{ev['home_team']} - {ev['away_team']}",
                                   "league": sport.replace("soccer_", "").replace("_", " ").title(),
-                                  "time": ev["commence_time"].replace("T", " ").replace("Z", " UTC")})
+                                  "time": fmt_time(ev["commence_time"]),
+                                  "date": date_key(ev["commence_time"])})
             log.extend(new.values())
             known.update(new)
 
             if not findings:
                 continue
-            print(f"\n{ev['home_team']} - {ev['away_team']}  ({ev['commence_time']})")
+            print(f"\n{ev['home_team']} - {ev['away_team']}  ({fmt_time(ev['commence_time'])} svensk tid)")
             print(f"  Hemma: {fmt(h)}")
             print(f"  Borta: {fmt(a)}")
+            exp = match_expect(hx, ax)
+            if hx or ax:
+                print(f"  Hemma extra: {fmt_x(hx)}")
+                print(f"  Borta extra: {fmt_x(ax)}")
+                if exp:
+                    print(f"  {exp}")
             for kind, msg in findings:
                 print(f"  [{kind}] {msg}")
             report.append({
                 "league": sport.replace("soccer_", "").replace("_", " ").title(),
-                "time": ev["commence_time"].replace("T", " ").replace("Z", " UTC"),
+                "time": fmt_time(ev["commence_time"]),
+                "date": date_key(ev["commence_time"]),
                 "match": f"{ev['home_team']} - {ev['away_team']}",
                 "home": fmt(h), "away": fmt(a), "findings": findings,
+                "extra": ("<br>Hemma extra: " + html.escape(fmt_x(hx)) + "<br>Borta extra: "
+                          + html.escape(fmt_x(ax)) + ("<br>" + html.escape(exp) if exp else ""))
+                         if (hx or ax) else "",
             })
 
     picks.sort(key=lambda p: (-p["score"], -p["edge"]))
