@@ -33,6 +33,8 @@ jobs:
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
           REGIONS: "eu"
           ENABLE_BTTS: "0"
+          ENABLE_CC: ${{ vars.ENABLE_CC }}
+          CC_MAX_EVENTS: ${{ vars.CC_MAX_EVENTS }}
           # LEAGUES: "soccer_epl,soccer_spain_la_liga"   # avkommentera för färre ligor
       - name: Spara signallogg i repot
         run: |
