@@ -730,6 +730,7 @@ th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mut
 <h1>Betting-scanner</h1><div class="ts">Uppdaterad %%TS%% · %%N%% matcher med fynd</div>
 <section class="card" id="live"><div class="lg">Live idag · <span id="live-ts">hämtar…</span></div>
 <div id="live-body">Hämtar matcher…</div>
+<div id="live-err" class="st" style="color:#dc2626"></div>
 <div class="st" style="margin-top:8px">Resultat från ESPN:s öppna API, uppdateras var 45:e sekund medan sidan är öppen. ★ = matchen finns i din lista nedan.</div></section>
 %%PICKS%%
 %%SUMMARY%%
@@ -766,20 +767,29 @@ const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
 const norm=s=>String(s).toLowerCase().replace(/&/g,'and').normalize('NFD').replace(/[^a-z0-9]/g,'');
 function range(){const n=Date.now();const c=t=>dkey(new Date(t)).replace(/-/g,'');return c(n-864e5)+'-'+c(n+864e5);}
 let had=false;
-async function load(){
-const body=document.getElementById('live-body'),ts=document.getElementById('live-ts');
+async function one(l){
+const base='https://site.api.espn.com/apis/site/v2/sports/soccer/'+l[0]+'/scoreboard';
+let r;
 try{
-const res=await Promise.all(LEAGUES.map(async function(l){
-const r=await fetch('https://site.api.espn.com/apis/site/v2/sports/soccer/'+l[0]+'/scoreboard?limit=100&dates='+range());
-if(!r.ok)throw new Error('HTTP '+r.status);
-const j=await r.json();return [l[1],j.events||[]];}));
+r=await fetch(base+'?limit=100&dates='+range());
+if(!r.ok&&(r.status===400||r.status===404))r=await fetch(base);
+}catch(e){return {name:l[1],events:[],err:(e&&e.message)||'nätverksfel'};}
+if(!r.ok)return {name:l[1],events:[],err:'HTTP '+r.status};
+try{const j=await r.json();return {name:l[1],events:j.events||[],err:null};}
+catch(e){return {name:l[1],events:[],err:'ogiltigt svar'};}
+}
+async function load(){
+const body=document.getElementById('live-body'),ts=document.getElementById('live-ts'),eb=document.getElementById('live-err');
+try{
+const res=await Promise.all(LEAGUES.map(one));
+const errs=res.filter(x=>x.err);
 const today=dkey(new Date());
 const cards=[].slice.call(document.querySelectorAll('#list .card,#picks')).map(c=>norm(c.textContent));
 let html='',total=0,live=0;
 res.forEach(function(p){
-const evs=p[1].filter(e=>dkey(new Date(e.date))===today).sort((a,b)=>new Date(a.date)-new Date(b.date));
+const evs=p.events.filter(e=>dkey(new Date(e.date))===today).sort((a,b)=>new Date(a.date)-new Date(b.date));
 if(!evs.length)return;
-html+='<div class="lg lgl">'+esc(p[0])+'</div>';
+html+='<div class="lg lgl">'+esc(p.name)+'</div>';
 evs.forEach(function(e){
 const c=(e.competitions||[])[0]||{},cs=c.competitors||[];
 const h=cs.find(x=>x.homeAway==='home')||cs[0]||{},a=cs.find(x=>x.homeAway==='away')||cs[1]||{};
@@ -794,12 +804,21 @@ const nh=norm(hn),na=norm(an),star=cards.some(t=>t.includes(nh)&&t.includes(na))
 total++;
 html+='<div class="lv '+cls+'"><span class="lt">'+esc(label)+'</span><span class="th">'+esc(hn)+'</span><span class="ls">'+score+'</span><span class="ta">'+esc(an)+'</span>'+(star?'<span class="lstar" title="Finns i din lista">★</span>':'<span></span>')+'</div>';
 });});
-body.innerHTML=total?html:'<div class="st">Inga matcher i de fem ligorna idag.</div>';
-ts.textContent=total+' matcher'+(live?', '+live+' pågår':'')+' · '+new Date().toLocaleTimeString('sv-SE',{timeZone:TZ});
-had=true;
+if(errs.length===res.length){
+if(!had)body.innerHTML='<div class="st">Livedata kunde inte hämtas.</div>';
+}else{
+body.innerHTML=total?html:'<div class="st">Inga matcher i de fem ligorna idag.</div>';had=true;
+}
+let msg='';
+if(errs.length){
+msg=(errs.length===res.length?'Ingen liga kunde hämtas. ':'Misslyckades: ')+errs.map(x=>x.name+': '+x.err).join(', ');
+if(errs.some(x=>/fetch|load failed|network|cors/i.test(x.err)))msg+=' (webbläsaren verkar blockera anropet, t.ex. CORS eller ett tillägg)';
+}
+eb.textContent=msg;
+ts.textContent=errs.length===res.length?'senaste försöket misslyckades':total+' matcher'+(live?', '+live+' pågår':'')+' · '+new Date().toLocaleTimeString('sv-SE',{timeZone:TZ});
 }catch(err){
-if(!had)body.innerHTML='<div class="st">Livedata kunde inte hämtas (ESPN:s öppna API svarar inte eller blockeras). Försöker igen om en stund.</div>';
-ts.textContent='senaste försöket misslyckades';
+eb.textContent='Fel i sidans kod: '+(err&&err.message);
+ts.textContent='fel';
 }}
 load();
 setInterval(function(){if(!document.hidden)load();},45000);
