@@ -722,9 +722,15 @@ table{width:100%;border-collapse:collapse;font-size:14px;margin-top:6px}
 th,td{text-align:right;padding:5px 4px;border-top:1px solid var(--bd)}
 th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mut);font-size:12px}
 .pick{padding:9px 0;border-top:1px solid var(--bd)}.pick:first-of-type{border-top:0}
+.lv{display:grid;grid-template-columns:52px 1fr 52px 1fr 16px;gap:6px;align-items:center;padding:5px 0;border-top:1px solid var(--bd);font-size:14px}
+.lv .th{text-align:right}.lv .ls{text-align:center;font-weight:700}.lt{font-size:12px;color:var(--mut)}
+.lv.in .lt{color:#dc2626;font-weight:700}.lstar{color:var(--avv)}.lgl{margin-top:10px}
 .rank{font-weight:700;color:var(--mut);margin-right:6px}.sc{float:right;font-size:12px;font-weight:700;color:var(--val)}
 </style></head><body>
 <h1>Betting-scanner</h1><div class="ts">Uppdaterad %%TS%% · %%N%% matcher med fynd</div>
+<section class="card" id="live"><div class="lg">Live idag · <span id="live-ts">hämtar…</span></div>
+<div id="live-body">Hämtar matcher…</div>
+<div class="st" style="margin-top:8px">Resultat från ESPN:s öppna API, uppdateras var 45:e sekund medan sidan är öppen. ★ = matchen finns i din lista nedan.</div></section>
 %%PICKS%%
 %%SUMMARY%%
 %%DAYS%%
@@ -748,7 +754,58 @@ const e=document.getElementById('pk-empty');if(e)e.style.display=n?'none':'';
 document.getElementById('bar').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;setOn(e.currentTarget,b);S.k=b.dataset.k;apply()});
 const db=document.getElementById('dbar');
 if(db)db.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;setOn(db,b);S.d=b.dataset.d;apply()});
-</script></body></html>"""
+</script>
+<script>
+(function(){
+const LEAGUES=[['eng.1','Premier League'],['esp.1','La Liga'],['ger.1','Bundesliga'],['ita.1','Serie A'],['fra.1','Ligue 1']];
+const TZ='Europe/Stockholm';
+const fDate=new Intl.DateTimeFormat('sv-SE',{timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit'});
+const fTime=new Intl.DateTimeFormat('sv-SE',{timeZone:TZ,hour:'2-digit',minute:'2-digit'});
+const dkey=d=>fDate.format(d);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+const norm=s=>String(s).toLowerCase().replace(/&/g,'and').normalize('NFD').replace(/[^a-z0-9]/g,'');
+function range(){const n=Date.now();const c=t=>dkey(new Date(t)).replace(/-/g,'');return c(n-864e5)+'-'+c(n+864e5);}
+let had=false;
+async function load(){
+const body=document.getElementById('live-body'),ts=document.getElementById('live-ts');
+try{
+const res=await Promise.all(LEAGUES.map(async function(l){
+const r=await fetch('https://site.api.espn.com/apis/site/v2/sports/soccer/'+l[0]+'/scoreboard?limit=100&dates='+range());
+if(!r.ok)throw new Error('HTTP '+r.status);
+const j=await r.json();return [l[1],j.events||[]];}));
+const today=dkey(new Date());
+const cards=[].slice.call(document.querySelectorAll('#list .card,#picks')).map(c=>norm(c.textContent));
+let html='',total=0,live=0;
+res.forEach(function(p){
+const evs=p[1].filter(e=>dkey(new Date(e.date))===today).sort((a,b)=>new Date(a.date)-new Date(b.date));
+if(!evs.length)return;
+html+='<div class="lg lgl">'+esc(p[0])+'</div>';
+evs.forEach(function(e){
+const c=(e.competitions||[])[0]||{},cs=c.competitors||[];
+const h=cs.find(x=>x.homeAway==='home')||cs[0]||{},a=cs.find(x=>x.homeAway==='away')||cs[1]||{};
+const hn=(h.team&&(h.team.displayName||h.team.name))||'?',an=(a.team&&(a.team.displayName||a.team.name))||'?';
+const st=(e.status&&e.status.type)||{},state=st.state||'pre';
+let label,cls='';
+if(state==='in'){live++;const det=(st.shortDetail||'')+' '+(st.detail||'');label=/HT|Half/i.test(det)?'Paus':((e.status&&e.status.displayClock)||st.shortDetail||'Live');cls='in';}
+else if(state==='post'){label=/POSTPONED|CANCEL|SUSPEND|ABANDON/i.test(st.name||'')?'Inställd':'Slut';cls='post';}
+else label=fTime.format(new Date(e.date));
+const score=state==='pre'?'–':((h.score!=null?h.score:0)+' – '+(a.score!=null?a.score:0));
+const nh=norm(hn),na=norm(an),star=cards.some(t=>t.includes(nh)&&t.includes(na));
+total++;
+html+='<div class="lv '+cls+'"><span class="lt">'+esc(label)+'</span><span class="th">'+esc(hn)+'</span><span class="ls">'+score+'</span><span class="ta">'+esc(an)+'</span>'+(star?'<span class="lstar" title="Finns i din lista">★</span>':'<span></span>')+'</div>';
+});});
+body.innerHTML=total?html:'<div class="st">Inga matcher i de fem ligorna idag.</div>';
+ts.textContent=total+' matcher'+(live?', '+live+' pågår':'')+' · '+new Date().toLocaleTimeString('sv-SE',{timeZone:TZ});
+had=true;
+}catch(err){
+if(!had)body.innerHTML='<div class="st">Livedata kunde inte hämtas (ESPN:s öppna API svarar inte eller blockeras). Försöker igen om en stund.</div>';
+ts.textContent='senaste försöket misslyckades';
+}}
+load();
+setInterval(function(){if(!document.hidden)load();},45000);
+})();
+</script>
+</body></html>"""
 
 
 def pct(x):
