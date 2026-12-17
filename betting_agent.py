@@ -2,7 +2,7 @@
 """
 Betting-agent för fotboll: 1X2, Över/Under och BTTS.
 - Odds: The Odds API (https://the-odds-api.com)
-- Resultat/form: football-data.org (https://www.football-data.org)
+- Resultat/form: football-data.org (https://www.football-data.org); för skotska och danska ligorna Sportmonks (gratisplan)
 - Skott, skott på mål, hörnor, kort, fouls: football-data.co.uk (gratis CSV, ingen nyckel)
 - Odds på totalt antal hörnor och kort (valfritt, ENABLE_CC=1): The Odds API, kostar extra kvot
 
@@ -44,7 +44,17 @@ LEAGUES = {  # Odds API-nyckel -> football-data.org-kod
     "soccer_germany_bundesliga": "BL1",
     "soccer_italy_serie_a": "SA",
     "soccer_france_ligue_one": "FL1",
+    "soccer_spl": "SPL",                    # Scottish Premiership
+    "soccer_denmark_superliga": "DNK",      # Danish Superliga
 }
+# Ligor som inte finns gratis hos football-data.org hämtar resultat från Sportmonks (liga-id)
+SM_LEAGUE = {"SPL": 501, "DNK": 271}
+SM_KEY = os.getenv("SPORTMONKS_KEY")
+SM_BASE = "https://api.sportmonks.com/v3/football"
+LEAGUE_NAMES = {"soccer_epl": "Premier League", "soccer_spain_la_liga": "La Liga",
+                "soccer_germany_bundesliga": "Bundesliga", "soccer_italy_serie_a": "Serie A",
+                "soccer_france_ligue_one": "Ligue 1", "soccer_spl": "Scottish Premiership",
+                "soccer_denmark_superliga": "Danish Superliga"}
 
 REGIONS = os.getenv("REGIONS", "eu,uk")
 ENABLE_BTTS = os.getenv("ENABLE_BTTS", "1") == "1"
@@ -78,7 +88,7 @@ CC_HOURS = env_num("CC_HOURS", 48)                   # bara matcher som börjar 
 CC_MAX_EVENTS = int(env_num("CC_MAX_EVENTS", 3))     # max matcher per liga och körning
 CC_MIN_BOOKS = 2
 W_CC = 0.25                                          # modellens vikt för hörnor/kort
-CSV_LEAGUE = {"PL": "E0", "PD": "SP1", "BL1": "D1", "SA": "I1", "FL1": "F1"}
+CSV_LEAGUE = {"PL": "E0", "PD": "SP1", "BL1": "D1", "SA": "I1", "FL1": "F1", "SPL": "SC0"}
 LOGGED_KINDS = SIGNAL_KINDS | {"TOPP"}
 
 # Topplista: hårda krav, sedan poäng
@@ -228,7 +238,7 @@ ALIAS = {
     "ein frankfurt": "eintracht frankfurt", "paris sg": "paris saint germain",
     "inter": "inter milan", "lyon": "olympique lyonnais", "st etienne": "saint etienne",
     "man utd": "manchester united", "olympique de marseille": "marseille",
-    "stade rennais": "rennes", "santander": "real racing club de santander",
+    "stade rennais": "rennes", "kbenhavn": "copenhagen", "santander": "real racing club de santander",
     "racing santander": "real racing club de santander",
     "deportivo alaves": "alaves", "stade brestois 29": "brest",
     "rcd espanyol de barcelona": "espanyol", "stade rennais 1901": "rennes",
@@ -257,31 +267,89 @@ def find_team(name, stats):
 _cache, _league, _results = {}, {}, {}
 
 
+def _sm_json(url):
+    r = requests.get(url, headers={"Authorization": SM_KEY}, timeout=30)
+    if r.status_code in (401, 403):
+        r = requests.get(url + "&api_token=" + SM_KEY, timeout=30)
+    if r.status_code in (400, 422) and "&filters=" in url:
+        return _sm_json(re.sub(r"&filters=[^&]*", "", url))
+    r.raise_for_status()
+    return r.json()
+
+
+def sportmonks_matches(code):
+    """Avslutade matcher (senaste 150 dagarna) för en liga från Sportmonks, i samma format som football-data.org."""
+    lid = SM_LEAGUE[code]
+    today = datetime.datetime.now(UTC).date()
+    start = today - datetime.timedelta(days=150)
+    out, page = [], 1
+    while page <= 15:
+        data = _sm_json(f"{SM_BASE}/fixtures/between/{start}/{today}?include=participants;scores;state"
+                        f"&filters=fixtureLeagues:{lid}&per_page=50&page={page}")
+        for f in data.get("data") or []:
+            if f.get("league_id") != lid or (f.get("state") or {}).get("short_name") not in ("FT", "AET", "FT_PEN"):
+                continue
+            names = {(p.get("meta") or {}).get("location"): p.get("name") for p in f.get("participants") or []}
+            goals = {}
+            for sc in f.get("scores") or []:
+                if sc.get("description") == "CURRENT":
+                    goals[(sc.get("score") or {}).get("participant")] = (sc.get("score") or {}).get("goals")
+            if not (names.get("home") and names.get("away")) or None in (goals.get("home"), goals.get("away")):
+                continue
+            try:
+                d = datetime.datetime.strptime(f["starting_at"], "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (KeyError, ValueError):
+                continue
+            out.append({"home": names["home"], "away": names["away"], "date": d,
+                        "hg": int(goals["home"]), "ag": int(goals["away"])})
+        if not (data.get("pagination") or {}).get("has_more"):
+            break
+        page += 1
+    return sorted(out, key=lambda m: m["date"])
+
+
 def team_stats(code):
-    if not FD_KEY:
-        return {}
     if code in _cache:
         return _cache[code]
-    try:
-        r = requests.get(f"https://api.football-data.org/v4/competitions/{code}/matches",
-                         headers={"X-Auth-Token": FD_KEY},
-                         params={"status": "FINISHED"}, timeout=20)
-        r.raise_for_status()
-    except requests.RequestException as e:
-        body = e.response.text[:300] if getattr(e, "response", None) is not None else ""
-        print(f"  (statistik misslyckades: {e} | svar: {body})")
-        return {}
+    if code in SM_LEAGUE:
+        if not SM_KEY:
+            print("  (SPORTMONKS_KEY saknas: ingen form/statistik och inga resultat för den här ligan)")
+            return {}
+        try:
+            matches = sportmonks_matches(code)
+        except requests.RequestException as e:
+            body = e.response.text[:200] if getattr(e, "response", None) is not None else ""
+            print(f"  (Sportmonks misslyckades: {e} | svar: {body})")
+            return {}
+    else:
+        if not FD_KEY:
+            return {}
+        try:
+            r = requests.get(f"https://api.football-data.org/v4/competitions/{code}/matches",
+                             headers={"X-Auth-Token": FD_KEY},
+                             params={"status": "FINISHED"}, timeout=20)
+            r.raise_for_status()
+        except requests.RequestException as e:
+            body = e.response.text[:300] if getattr(e, "response", None) is not None else ""
+            print(f"  (statistik misslyckades: {e} | svar: {body})")
+            return {}
+        matches = []
+        for m in sorted(r.json()["matches"], key=lambda x: x["utcDate"]):
+            hg, ag = m["score"]["fullTime"]["home"], m["score"]["fullTime"]["away"]
+            if hg is not None:
+                matches.append({"home": m["homeTeam"]["name"], "away": m["awayTeam"]["name"],
+                                "date": m["utcDate"], "hg": hg, "ag": ag})
+    return build_team_stats(code, matches)
 
+
+def build_team_stats(code, matches):
     games = defaultdict(list)       # lag -> [(hemma?, gjorda, insläppta)]
     results, hg_tot, ag_tot, n_tot = [], 0, 0, 0
-    for m in sorted(r.json()["matches"], key=lambda x: x["utcDate"]):
-        hg, ag = m["score"]["fullTime"]["home"], m["score"]["fullTime"]["away"]
-        if hg is None:
-            continue
-        h, a = m["homeTeam"]["name"], m["awayTeam"]["name"]
+    for m in matches:
+        hg, ag, h, a = m["hg"], m["ag"], m["home"], m["away"]
         games[h].append((True, hg, ag))
         games[a].append((False, ag, hg))
-        results.append({"home": h, "away": a, "date": m["utcDate"], "hg": hg, "ag": ag})
+        results.append(m)
         hg_tot, ag_tot, n_tot = hg_tot + hg, ag_tot + ag, n_tot + 1
 
     _league[code] = {"home": hg_tot / n_tot if n_tot else 1.5,
@@ -758,7 +826,7 @@ if(db)db.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
 </script>
 <script>
 (function(){
-const LEAGUES=[['eng.1','Premier League'],['esp.1','La Liga'],['ger.1','Bundesliga'],['ita.1','Serie A'],['fra.1','Ligue 1']];
+const LEAGUES=[['eng.1','Premier League'],['esp.1','La Liga'],['ger.1','Bundesliga'],['ita.1','Serie A'],['fra.1','Ligue 1'],['sco.1','Scottish Premiership'],['den.1','Danish Superliga']];
 const TZ='Europe/Stockholm';
 const fDate=new Intl.DateTimeFormat('sv-SE',{timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit'});
 const fTime=new Intl.DateTimeFormat('sv-SE',{timeZone:TZ,hour:'2-digit',minute:'2-digit'});
@@ -807,7 +875,7 @@ html+='<div class="lv '+cls+'"><span class="lt">'+esc(label)+'</span><span class
 if(errs.length===res.length){
 if(!had)body.innerHTML='<div class="st">Livedata kunde inte hämtas.</div>';
 }else{
-body.innerHTML=total?html:'<div class="st">Inga matcher i de fem ligorna idag.</div>';had=true;
+body.innerHTML=total?html:'<div class="st">Inga matcher i ligorna idag.</div>';had=true;
 }
 let msg='';
 if(errs.length){
@@ -982,7 +1050,7 @@ def main():
                                   "odds": c["odds"], "fair": c["fair"], "edge": c["edge_mkt"],
                                   "score": score, "why": why,
                                   "match": f"{ev['home_team']} - {ev['away_team']}",
-                                  "league": sport.replace("soccer_", "").replace("_", " ").title(),
+                                  "league": LEAGUE_NAMES.get(sport, sport.replace("soccer_", "").replace("_", " ").title()),
                                   "time": fmt_time(ev["commence_time"]),
                                   "date": date_key(ev["commence_time"])})
             log.extend(new.values())
@@ -1002,7 +1070,7 @@ def main():
             for kind, msg in findings:
                 print(f"  [{kind}] {msg}")
             report.append({
-                "league": sport.replace("soccer_", "").replace("_", " ").title(),
+                "league": LEAGUE_NAMES.get(sport, sport.replace("soccer_", "").replace("_", " ").title()),
                 "time": fmt_time(ev["commence_time"]),
                 "date": date_key(ev["commence_time"]),
                 "match": f"{ev['home_team']} - {ev['away_team']}",
