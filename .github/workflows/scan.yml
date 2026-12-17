@@ -31,6 +31,7 @@ jobs:
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
           FOOTBALL_DATA_KEY: ${{ secrets.FOOTBALL_DATA_KEY }}
+          SPORTMONKS_KEY: ${{ secrets.SPORTMONKS_KEY }}
           REGIONS: "eu"
           ENABLE_BTTS: "0"
           ENABLE_CC: ${{ vars.ENABLE_CC }}
