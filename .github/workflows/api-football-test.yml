@@ -1,0 +1,27 @@
+name: Test API-Football
+
+on:
+  workflow_dispatch:   # körs bara när du trycker på knappen
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ett testanrop (kostar 1 av dina 100 anrop per dag)
+        env:
+          KEY: ${{ secrets.API_FOOTBALL_KEY }}
+        run: |
+          curl -s -D headers.txt \
+            "https://v3.football.api-sports.io/fixtures?league=39&season=2026&next=3" \
+            -H "x-apisports-key: $KEY" -o body.json
+          echo "--- kvot ---"
+          grep -i "x-ratelimit-requests" headers.txt || echo "(inga kvotrubriker i svaret)"
+          echo "--- svar ---"
+          python3 - <<'PY'
+          import json
+          d = json.load(open("body.json"))
+          print("errors :", d.get("errors"))
+          print("results:", d.get("results"))
+          for f in d.get("response", []):
+              print(f["fixture"]["date"], f["teams"]["home"]["name"], "-", f["teams"]["away"]["name"])
+          PY
