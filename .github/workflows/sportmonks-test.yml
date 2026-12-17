@@ -1,0 +1,109 @@
+name: Test Sportmonks
+
+on:
+  workflow_dispatch:   # körs bara när du trycker på knappen
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Testanrop mot Sportmonks (gratisplan, cirka 15 anrop)
+        env:
+          KEY: ${{ secrets.SPORTMONKS_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, json, datetime, urllib.request, urllib.error, urllib.parse
+
+          KEY = os.environ["KEY"]
+          BASE = "https://api.sportmonks.com/v3/football"
+          BASEKEYS = {"id", "sport_id", "league_id", "season_id", "stage_id", "group_id", "aggregate_id",
+                      "round_id", "state_id", "venue_id", "name", "starting_at", "result_info", "leg",
+                      "details", "length", "placeholder", "has_odds", "has_premium_odds",
+                      "starting_at_timestamp"}
+
+
+          def get(path, **params):
+              for mode in ("header", "query"):
+                  q = dict(params)
+                  headers = {"Accept": "application/json"}
+                  if mode == "header":
+                      headers["Authorization"] = KEY
+                  else:
+                      q["api_token"] = KEY
+                  url = BASE + path + ("?" + urllib.parse.urlencode(q, safe=";,:.") if q else "")
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                          return r.status, json.load(r), mode
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", "replace")
+                      try:
+                          data = json.loads(body)
+                      except Exception:
+                          data = {"raw": body[:300]}
+                      if e.code in (401, 403) and mode == "header":
+                          continue
+                      return e.code, data, mode
+                  except Exception as e:
+                      return 0, {"message": str(e)}, mode
+              return 0, {}, "?"
+
+
+          def msg(d):
+              return str(d.get("message") or d.get("error") or d.get("raw") or "")[:200] if isinstance(d, dict) else ""
+
+
+          def teams(f):
+              ps = sorted(f.get("participants") or [], key=lambda p: (p.get("meta") or {}).get("location") != "home")
+              return " - ".join(p.get("name", "?") for p in ps)
+
+
+          def extra(d):
+              data = d.get("data") if isinstance(d, dict) else None
+              if not isinstance(data, dict):
+                  return {}
+              return {k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in data.items() if k not in BASEKEYS}
+
+
+          today = datetime.date.today()
+          print("=== A. Kommande matcher (7 dagar) ===")
+          st, d, mode = get(f"/fixtures/between/{today}/{today + datetime.timedelta(days=7)}",
+                            include="participants;league;state;scores", per_page=50)
+          print("HTTP", st, "| nyckel skickad via:", mode)
+          print("meddelande:", msg(d) or "(inget)")
+          print("rate_limit:", d.get("rate_limit") if isinstance(d, dict) else None)
+          fx = (d.get("data") or []) if isinstance(d, dict) else []
+          print("antal matcher:", len(fx))
+          for f in fx[:12]:
+              print(" ", f.get("starting_at"), "|", (f.get("league") or {}).get("name"), "|", teams(f))
+
+          up = next((f for f in fx if f.get("league_id") in (8, 82)), fx[0] if fx else None)
+          print("\n=== B. Vad går att hämta för en kommande match? ===")
+          if not up:
+              print("Ingen kommande match hittades, hoppar över.")
+          else:
+              print("match:", teams(up), up.get("starting_at"))
+              for inc in ["sidelined", "expectedLineups", "lineups", "predictions", "referees", "odds", "xGFixture"]:
+                  st, d, _ = get(f"/fixtures/{up['id']}", include=inc)
+                  print(f"  {inc:16} HTTP {st} | innehåll: {extra(d) or '(inget)'} | {msg(d)}")
+
+          print("\n=== C. Statistik för en avslutad match ===")
+          st, d, _ = get(f"/fixtures/between/{today - datetime.timedelta(days=14)}/{today}",
+                         include="participants;league;state", per_page=50)
+          done = [f for f in ((d.get("data") or []) if isinstance(d, dict) else [])
+                  if (f.get("state") or {}).get("short_name") in ("FT", "AET", "FT_PEN")]
+          done.sort(key=lambda f: (f.get("league_id") not in (8, 82), f.get("starting_at", "")), reverse=False)
+          if not done:
+              print("Ingen avslutad match de senaste 14 dagarna hittades. HTTP", st, msg(d))
+          else:
+              f = done[0]
+              print("match:", teams(f), f.get("starting_at"))
+              st, d, _ = get(f"/fixtures/{f['id']}", include="statistics.type")
+              stats = ((d.get("data") or {}).get("statistics") or []) if isinstance(d, dict) else []
+              print(f"  statistics HTTP {st} | {len(stats)} poster | {msg(d)}")
+              for s in stats[:16]:
+                  print("   ", (s.get("type") or {}).get("name"), (s.get("data") or {}).get("value"), s.get("location"))
+              for inc in ["xGFixture", "referees", "events"]:
+                  st, d, _ = get(f"/fixtures/{f['id']}", include=inc)
+                  print(f"  {inc:12} HTTP {st} | innehåll: {extra(d) or '(inget)'} | {msg(d)}")
+          print("\nKlart.")
+          PY
