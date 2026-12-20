@@ -89,6 +89,7 @@ CC_MAX_EVENTS = int(env_num("CC_MAX_EVENTS", 3))     # max matcher per liga och 
 CC_MIN_BOOKS = 2
 W_CC = 0.25                                          # modellens vikt för hörnor/kort
 CSV_LEAGUE = {"PL": "E0", "PD": "SP1", "BL1": "D1", "SA": "I1", "FL1": "F1", "SPL": "SC0"}
+STUCK_DAYS = env_num("STUCK_DAYS", 3)   # varna när en signal väntat längre än så
 LOGGED_KINDS = SIGNAL_KINDS | {"TOPP"}
 
 # Topplista: hårda krav, sedan poäng
@@ -746,6 +747,74 @@ def settle(log):
     return done
 
 
+def stuck_report(log, now):
+    """Signaler som legat som väntande längre än STUCK_DAYS: varför, och förslag på alias."""
+    groups = {}
+    for r in log:
+        if r["status"] != "pending":
+            continue
+        if now - parse_t(r["commence_time"]) < datetime.timedelta(days=STUCK_DAYS):
+            continue
+        key = (r["code"], r["home"], r["away"], r["commence_time"])
+        g = groups.setdefault(key, {"code": r["code"], "home": r["home"], "away": r["away"],
+                                    "commence_time": r["commence_time"], "n": 0, "cc": False})
+        g["n"] += 1
+        g["cc"] = g["cc"] or r["market"] in CC_FIELD
+    out = []
+    for g in groups.values():
+        t0 = parse_t(g["commence_time"])
+        if g["cc"]:
+            pool = _xresults.get(g["code"], [])
+            window = [r for r in pool if abs((r["date"] - t0.date()).days) <= 1]
+        else:
+            pool = _results.get(g["code"], [])
+            window = [r for r in pool if abs((parse_t(r["date"]) - t0).total_seconds()) <= 36 * 3600]
+        g["alias"] = []
+        if not pool:
+            g["reason"] = ("inga resultat inlästa för ligan (kontrollera nycklarna och felrader högre upp i loggen)"
+                           if not g["cc"] else "ingen CSV-statistik inläst för ligan")
+        elif not window:
+            g["reason"] = ("ingen avslutad match hos källan inom ±36 timmar (uppskjuten, eller resultatet är "
+                           "ännu inte inlagt)")
+        else:
+            best = max(window, key=lambda r: sim(g["home"], r["home"]) + sim(g["away"], r["away"]))
+            s1, s2 = sim(g["home"], best["home"]), sim(g["away"], best["away"])
+            if s1 >= 0.6 and s2 >= 0.6:
+                g["reason"] = "lagnamnen matchar men signalen blev ändå inte rättad (kontrollera marknad och linje)"
+            elif s1 + s2 < 0.9:
+                g["reason"] = f"ingen trolig match hos källan (närmast: {best['home']} - {best['away']})"
+            else:
+                g["reason"] = "lagnamn matchar inte mellan odds-källan och resultat-källan"
+                for mine, src, sc in ((g["home"], best["home"], s1), (g["away"], best["away"], s2)):
+                    if sc < 0.6:
+                        g["alias"].append(f'"{norm(src)}": "{an(mine)}",   # {src} = {mine}')
+        out.append(g)
+    return sorted(out, key=lambda g: g["commence_time"])
+
+
+def stuck_text(stuck):
+    lines = [f"\n=== VARNING: {sum(g['n'] for g in stuck)} signaler på {len(stuck)} matcher har väntat "
+             f"längre än {STUCK_DAYS:g} dagar ==="]
+    for g in stuck:
+        lines.append(f"  {g['home']} - {g['away']} ({fmt_time(g['commence_time'])}, {g['n']} signaler): {g['reason']}")
+        lines += [f"      lägg till i ALIAS: {a}" for a in g["alias"]]
+    return "\n".join(lines)
+
+
+def stuck_html(stuck):
+    if not stuck:
+        return ""
+    rows = ""
+    for g in stuck:
+        al = "".join(f"<br><code>{html.escape(a)}</code>" for a in g["alias"])
+        rows += (f'<div class="f"><b>{html.escape(g["home"])} - {html.escape(g["away"])}</b> '
+                 f'({html.escape(fmt_time(g["commence_time"]))}, {g["n"]} signaler)<br>'
+                 f'{html.escape(g["reason"])}{al}</div>')
+    return ('<section class="card"><div class="lg" style="color:#dc2626">Varning: signaler som inte kunnat rättas</div>'
+            f'{rows}<div class="st">Väntat längre än {STUCK_DAYS:g} dagar. Alias-raderna läggs i ALIAS-listan i '
+            'betting_agent.py.</div></section>')
+
+
 def summarize(log):
     out = {}
     for kind in sorted(LOGGED_KINDS):
@@ -802,6 +871,7 @@ th:first-child,td:first-child{text-align:left}th{font-weight:600;color:var(--mut
 <div class="st" style="margin-top:8px">Resultat från ESPN:s öppna API, uppdateras var 45:e sekund medan sidan är öppen. ★ = matchen finns i din lista nedan.</div></section>
 %%PICKS%%
 %%SUMMARY%%
+%%WARN%%
 %%DAYS%%
 <div class="bar" id="bar">
 <button class="on" data-k="ALL">Alla typer</button><button data-k="ARBITRAGE">Arbitrage</button>
@@ -932,7 +1002,7 @@ def picks_html(top):
             'startelvor och skador innan du gör något.</div></section>')
 
 
-def write_html(report, summ, top, path="betting_report.html"):
+def write_html(report, summ, top, warn="", path="betting_report.html"):
     cards = []
     for r in report:
         rows = "".join(
@@ -949,7 +1019,7 @@ def write_html(report, summ, top, path="betting_report.html"):
                + "</div>") if days else ""
     body = "".join(cards) or '<div class="empty">Inga fynd just nu.</div>'
     page = (TEMPLATE.replace("%%CARDS%%", body).replace("%%N%%", str(len(report)))
-            .replace("%%DAYS%%", day_bar).replace("%%PICKS%%", picks_html(top)).replace("%%SUMMARY%%", summary_html(summ))
+            .replace("%%DAYS%%", day_bar).replace("%%PICKS%%", picks_html(top)).replace("%%SUMMARY%%", summary_html(summ)).replace("%%WARN%%", warn)
             .replace("%%TS%%", datetime.datetime.now().strftime("%Y-%m-%d %H:%M")))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(page)
@@ -1104,6 +1174,9 @@ def main():
             known.add(row["id"])
 
     settled = settle(log)
+    stuck = stuck_report(log, now)
+    if stuck:
+        print(stuck_text(stuck))
     save_log(log)
     summ = summarize(log)
     print(f"\nLogg: {len(log)} signaler, {settled} avgjorda i denna körning.")
@@ -1111,7 +1184,7 @@ def main():
         print(f"  {k}: {s_['n']} avgjorda, träff {pct(s_['hit'])}, "
               f"ROI {'–' if s_['roi'] is None else format(s_['roi'] * 100, '+.1f') + '%'}, "
               f"{s_['pending']} väntar")
-    write_html(report, summ, top)
+    write_html(report, summ, top, stuck_html(stuck))
 
 
 if __name__ == "__main__":
