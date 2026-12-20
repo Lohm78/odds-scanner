@@ -906,16 +906,23 @@ const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
 const norm=s=>String(s).toLowerCase().replace(/&/g,'and').normalize('NFD').replace(/[^a-z0-9]/g,'');
 function range(){const n=Date.now();const c=t=>dkey(new Date(t)).replace(/-/g,'');return c(n-864e5)+'-'+c(n+864e5);}
 let had=false;
+async function getEv(url){
+const r=await fetch(url);
+if(!r.ok)throw new Error('HTTP '+r.status);
+const j=await r.json();
+return j.events||[];
+}
 async function one(l){
 const base='https://site.api.espn.com/apis/site/v2/sports/soccer/'+l[0]+'/scoreboard';
-let r;
-try{
-r=await fetch(base+'?limit=100&dates='+range());
-if(!r.ok&&(r.status===400||r.status===404))r=await fetch(base);
-}catch(e){return {name:l[1],events:[],err:(e&&e.message)||'nätverksfel'};}
-if(!r.ok)return {name:l[1],events:[],err:'HTTP '+r.status};
-try{const j=await r.json();return {name:l[1],events:j.events||[],err:null};}
-catch(e){return {name:l[1],events:[],err:'ogiltigt svar'};}
+const t=dkey(new Date()).replace(/-/g,'');
+let evs=[],err=null;
+try{evs=await getEv(base+'?limit=100&dates='+t);}
+catch(e){err=(e&&e.message)||'nätverksfel';}
+if(err||!evs.length){
+try{const alt=await getEv(base+'?limit=100');if(alt.length){evs=alt;err=null;}else if(err){err=null;}}
+catch(e2){}
+}
+return {name:l[1],events:evs,err:err};
 }
 async function load(){
 const body=document.getElementById('live-body'),ts=document.getElementById('live-ts'),eb=document.getElementById('live-err');
@@ -924,9 +931,10 @@ const res=await Promise.all(LEAGUES.map(one));
 const errs=res.filter(x=>x.err);
 const today=dkey(new Date());
 const cards=[].slice.call(document.querySelectorAll('#list .card,#picks')).map(c=>norm(c.textContent));
-let html='',total=0,live=0;
+let html='',total=0,live=0;const cnt=[];
 res.forEach(function(p){
 const evs=p.events.filter(e=>dkey(new Date(e.date))===today).sort((a,b)=>new Date(a.date)-new Date(b.date));
+cnt.push(p.name+': '+p.events.length+' hämtade, '+evs.length+' idag');
 if(!evs.length)return;
 html+='<div class="lg lgl">'+esc(p.name)+'</div>';
 evs.forEach(function(e){
@@ -946,7 +954,7 @@ html+='<div class="lv '+cls+'"><span class="lt">'+esc(label)+'</span><span class
 if(errs.length===res.length){
 if(!had)body.innerHTML='<div class="st">Livedata kunde inte hämtas.</div>';
 }else{
-body.innerHTML=total?html:'<div class="st">Inga matcher i ligorna idag.</div>';had=true;
+body.innerHTML=total?html:'<div class="st">Inga matcher i ligorna idag.<br>ESPN gav: '+esc(cnt.join(' · '))+'</div>';had=true;
 }
 let msg='';
 if(errs.length){
